@@ -72,7 +72,7 @@
         <input id="cannyThreshold" type="range" min="20" max="200" step="10" value="80">
       </label>
     </div>
-    <p class="note">調整滑桿後，右邊結果會即時更新。人臉偵測使用課堂教材中的 Haar 特徵與 CascadeClassifier；馬賽克、模糊與 Canny 則是影像處理功能的延伸應用。</p>
+    <p class="note">調整滑桿後，右邊結果會即時更新。人臉偵測使用課堂教材中的 Haar 特徵與 CascadeClassifier，並加入小框與重疊框篩選，減少衣服或背景紋路造成的誤偵測；馬賽克、模糊與 Canny 則是影像處理功能的延伸應用。</p>
   </section>
 
   <section class="card compare">
@@ -197,11 +197,37 @@ function detectFaces(src) {
     if (!classifier.load('haarcascade_frontalface_default.xml')) throw new Error('classifier load failed');
     const scaleFactor = Number(document.getElementById('scaleFactor').value);
     const minNeighbors = Number(document.getElementById('minNeighbors').value);
-    classifier.detectMultiScale(gray, faces, scaleFactor, minNeighbors, 0, new cv.Size(30, 30), new cv.Size(0, 0));
-    const result = [];
+    // Cap the minimum size: on a large photo, 6% of the image would
+    // exclude genuinely small/distant faces in a group photo.
+    const minFaceSize = Math.min(40, Math.max(30, Math.round(Math.min(src.cols, src.rows) * 0.06)));
+    classifier.detectMultiScale(gray, faces, scaleFactor, minNeighbors, 0, new cv.Size(minFaceSize, minFaceSize), new cv.Size(0, 0));
+    const candidates = [];
     for (let i = 0; i < faces.size(); i++) {
       const r = faces.get(i);
-      result.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+      const ratio = r.width / r.height;
+      if (ratio >= 0.65 && ratio <= 1.45) {
+        candidates.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+      }
+    }
+    if (candidates.length <= 1) return candidates;
+
+    // Haar sometimes marks clothing or background texture as a tiny extra
+    // face. When a clear face is present, discard boxes that are much
+    // smaller than the largest candidate, then remove overlapping duplicates.
+    const largestWidth = Math.max(...candidates.map(f => f.width));
+    const filtered = candidates
+      .filter(f => f.width >= largestWidth * 0.35)
+      .sort((a, b) => (b.width * b.height) - (a.width * a.height));
+    const result = [];
+    for (const face of filtered) {
+      const duplicate = result.some(kept => {
+        const overlapW = Math.max(0, Math.min(face.x + face.width, kept.x + kept.width) - Math.max(face.x, kept.x));
+        const overlapH = Math.max(0, Math.min(face.y + face.height, kept.y + kept.height) - Math.max(face.y, kept.y));
+        const overlap = overlapW * overlapH;
+        const union = face.width * face.height + kept.width * kept.height - overlap;
+        return union > 0 && overlap / union > 0.35;
+      });
+      if (!duplicate) result.push(face);
     }
     return result;
   } finally {
