@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>人臉偵測與隱私馬賽克小工具</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Microsoft JhengHei", "Noto Sans TC", sans-serif; margin: 0; background: #f4f6f8; color: #1f2933; }
+  header { background: #14532d; color: #fff; padding: 24px 20px; text-align: center; }
+  header h1 { margin: 0 0 8px; font-size: 28px; }
+  header p { margin: 0; opacity: .92; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px; }
+  .card { background: #fff; border-radius: 14px; padding: 18px; margin-bottom: 18px; box-shadow: 0 2px 10px rgba(0,0,0,.06); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button, .file-label { border: 0; border-radius: 9px; padding: 10px 16px; background: #e5e7eb; color: #111827; cursor: pointer; font-size: 15px; }
+  button.active { background: #15803d; color: #fff; }
+  button.primary { background: #14532d; color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=file] { display: none; }
+  .sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; margin-top: 14px; }
+  label.slider { display: block; font-size: 14px; }
+  label.slider output { font-weight: 700; color: #14532d; }
+  input[type=range] { width: 100%; }
+  .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 760px) { .compare { grid-template-columns: 1fr; } }
+  figure { margin: 0; }
+  figcaption { font-weight: 700; margin-bottom: 8px; }
+  canvas { width: 100%; height: auto; background: #e5e7eb; border-radius: 10px; display: block; }
+  #status { min-height: 24px; font-weight: 700; color: #14532d; }
+  #status.error { color: #b91c1c; }
+  .note { color: #52606d; font-size: 14px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<header>
+  <h1>人臉偵測與隱私馬賽克小工具</h1>
+  <p>上傳圖片，在瀏覽器本機完成人臉偵測、馬賽克、模糊與邊緣偵測。圖片不會上傳到伺服器。</p>
+</header>
+<main>
+  <section class="card">
+    <div class="row">
+      <label class="file-label" for="fileInput">上傳圖片</label>
+      <input id="fileInput" type="file" accept="image/*">
+      <button id="sampleBtn" type="button">使用範例圖</button>
+      <button id="downloadBtn" class="primary" type="button" disabled>下載處理結果</button>
+    </div>
+    <p id="status">OpenCV.js 載入中，請稍候…</p>
+  </section>
+
+  <section class="card">
+    <div class="row" id="modeButtons">
+      <button type="button" data-mode="detect" class="active">1. 人臉偵測</button>
+      <button type="button" data-mode="mosaic">2. 人臉馬賽克</button>
+      <button type="button" data-mode="blur">3. 高斯模糊</button>
+      <button type="button" data-mode="canny">4. Canny 邊緣偵測</button>
+    </div>
+    <div class="sliders">
+      <label class="slider">偵測 scaleFactor：<output id="scaleOut">1.10</output>
+        <input id="scaleFactor" type="range" min="1.05" max="1.50" step="0.05" value="1.10">
+      </label>
+      <label class="slider">偵測 minNeighbors：<output id="neighborsOut">4</output>
+        <input id="minNeighbors" type="range" min="1" max="8" step="1" value="4">
+      </label>
+      <label class="slider">馬賽克格子大小：<output id="mosaicOut">16</output>
+        <input id="mosaicSize" type="range" min="6" max="40" step="2" value="16">
+      </label>
+      <label class="slider">模糊強度：<output id="blurOut">15</output>
+        <input id="blurSize" type="range" min="3" max="31" step="2" value="15">
+      </label>
+      <label class="slider">Canny 門檻：<output id="cannyOut">80</output>
+        <input id="cannyThreshold" type="range" min="20" max="200" step="10" value="80">
+      </label>
+    </div>
+    <p class="note">調整滑桿後，右邊結果會即時更新。人臉偵測使用課堂教材中的 Haar 特徵與 CascadeClassifier；馬賽克、模糊與 Canny 則是影像處理功能的延伸應用。</p>
+  </section>
+
+  <section class="card compare">
+    <figure>
+      <figcaption>處理前</figcaption>
+      <canvas id="beforeCanvas" width="640" height="420"></canvas>
+    </figure>
+    <figure>
+      <figcaption>處理後</figcaption>
+      <canvas id="afterCanvas" width="640" height="420"></canvas>
+    </figure>
+  </section>
+</main>
+
+<script>
+let cvReady = false;
+let cascadeReady = false;
+let hasImage = false;
+let mode = 'detect';
+const statusEl = document.getElementById('status');
+const beforeCanvas = document.getElementById('beforeCanvas');
+const afterCanvas = document.getElementById('afterCanvas');
+const downloadBtn = document.getElementById('downloadBtn');
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.className = isError ? 'error' : '';
+}
+
+async function onOpenCvReady() {
+  try {
+    // Newer OpenCV.js builds expose cv as a Promise, and the Wasm
+    // runtime may finish initializing after the script's onload fires.
+    if (typeof cv !== 'undefined' && cv instanceof Promise) {
+      cv = await cv;
+    }
+    if (!cv.Mat) {
+      await new Promise(resolve => { cv.onRuntimeInitialized = resolve; });
+    }
+    cvReady = true;
+    loadCascade();
+  } catch (err) {
+    setStatus('OpenCV.js 載入失敗，請檢查網路後重新整理。', true);
+  }
+}
+
+async function loadCascade() {
+  try {
+    const response = await fetch('assets/haarcascade_frontalface_default.xml');
+    if (!response.ok) throw new Error('cascade file not found');
+    const data = new Uint8Array(await response.arrayBuffer());
+    cv.FS_createDataFile('/', 'haarcascade_frontalface_default.xml', data, true, false, false);
+    cascadeReady = true;
+    setStatus('載入完成。請上傳圖片，或先使用範例圖。');
+    loadSample();
+  } catch (err) {
+    setStatus('人臉偵測模型載入失敗，請確認 assets 資料夾有一起上傳。', true);
+  }
+}
+
+function drawImageToCanvas(img) {
+  const maxSide = 900;
+  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * scale));
+  const h = Math.max(1, Math.round(img.naturalHeight * scale));
+  beforeCanvas.width = w; beforeCanvas.height = h;
+  afterCanvas.width = w; afterCanvas.height = h;
+  beforeCanvas.getContext('2d').drawImage(img, 0, 0, w, h);
+  hasImage = true;
+  processImage();
+}
+
+function loadSample() {
+  const img = new Image();
+  img.onload = () => drawImageToCanvas(img);
+  img.onerror = () => setStatus('範例圖載入失敗，請改上傳自己的圖片。', true);
+  img.src = 'assets/sample.jpg';
+}
+
+document.getElementById('sampleBtn').addEventListener('click', loadSample);
+document.getElementById('fileInput').addEventListener('change', (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  if (!file.type.startsWith('image/')) {
+    setStatus('檔案格式錯誤，請選擇圖片檔。', true);
+    return;
+  }
+  const img = new Image();
+  img.onload = () => { drawImageToCanvas(img); URL.revokeObjectURL(img.src); };
+  img.onerror = () => setStatus('圖片讀取失敗，請換一張圖片。', true);
+  img.src = URL.createObjectURL(file);
+});
+
+document.getElementById('modeButtons').addEventListener('click', (event) => {
+  const btn = event.target.closest('button[data-mode]');
+  if (!btn) return;
+  mode = btn.dataset.mode;
+  document.querySelectorAll('#modeButtons button').forEach(b => b.classList.toggle('active', b === btn));
+  processImage();
+});
+
+const bindings = [
+  ['scaleFactor', 'scaleOut', v => Number(v).toFixed(2)],
+  ['minNeighbors', 'neighborsOut', v => v],
+  ['mosaicSize', 'mosaicOut', v => v],
+  ['blurSize', 'blurOut', v => v],
+  ['cannyThreshold', 'cannyOut', v => v]
+];
+for (const [inputId, outputId, format] of bindings) {
+  const input = document.getElementById(inputId);
+  const output = document.getElementById(outputId);
+  input.addEventListener('input', () => { output.textContent = format(input.value); processImage(); });
+}
+
+function detectFaces(src) {
+  const gray = new cv.Mat();
+  const faces = new cv.RectVector();
+  const classifier = new cv.CascadeClassifier();
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.equalizeHist(gray, gray);
+    if (!classifier.load('haarcascade_frontalface_default.xml')) throw new Error('classifier load failed');
+    const scaleFactor = Number(document.getElementById('scaleFactor').value);
+    const minNeighbors = Number(document.getElementById('minNeighbors').value);
+    classifier.detectMultiScale(gray, faces, scaleFactor, minNeighbors, 0, new cv.Size(30, 30), new cv.Size(0, 0));
+    const result = [];
+    for (let i = 0; i < faces.size(); i++) {
+      const r = faces.get(i);
+      result.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+    }
+    return result;
+  } finally {
+    gray.delete(); faces.delete(); classifier.delete();
+  }
+}
+
+function processImage() {
+  if (!cvReady || !cascadeReady) return;
+  if (!hasImage) { setStatus('請先上傳圖片，或使用範例圖。', true); return; }
+
+  const src = cv.imread(beforeCanvas);
+  let dst = null;
+  try {
+    if (mode === 'detect') {
+      dst = src.clone();
+      const faces = detectFaces(src);
+      for (const f of faces) {
+        cv.rectangle(dst, new cv.Point(f.x, f.y), new cv.Point(f.x + f.width, f.y + f.height), new cv.Scalar(0, 200, 0, 255), 3);
+      }
+      setStatus(faces.length ? `偵測完成：找到 ${faces.length} 張臉。` : '沒有偵測到人臉，可以把 scaleFactor 調小或 minNeighbors 調低再試。', faces.length === 0);
+    } else if (mode === 'mosaic') {
+      dst = src.clone();
+      const faces = detectFaces(src);
+      const block = Number(document.getElementById('mosaicSize').value);
+      for (const f of faces) {
+        const roi = dst.roi(new cv.Rect(f.x, f.y, f.width, f.height));
+        const small = new cv.Mat();
+        const smallW = Math.max(1, Math.round(f.width / block));
+        const smallH = Math.max(1, Math.round(f.height / block));
+        cv.resize(roi, small, new cv.Size(smallW, smallH), 0, 0, cv.INTER_LINEAR);
+        const mosaic = new cv.Mat();
+        cv.resize(small, mosaic, new cv.Size(f.width, f.height), 0, 0, cv.INTER_NEAREST);
+        mosaic.copyTo(roi);
+        mosaic.delete(); small.delete(); roi.delete();
+      }
+      setStatus(faces.length ? `馬賽克完成：已處理 ${faces.length} 張臉。` : '沒有偵測到人臉，所以沒有可馬賽克的區域。', faces.length === 0);
+    } else if (mode === 'blur') {
+      dst = new cv.Mat();
+      const k = Number(document.getElementById('blurSize').value);
+      cv.GaussianBlur(src, dst, new cv.Size(k, k), 0, 0, cv.BORDER_DEFAULT);
+      setStatus(`高斯模糊完成：kernel 大小 ${k}×${k}。`);
+    } else if (mode === 'canny') {
+      const gray = new cv.Mat();
+      dst = new cv.Mat();
+      const t = Number(document.getElementById('cannyThreshold').value);
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      cv.Canny(gray, dst, t, t * 2);
+      gray.delete();
+      setStatus(`Canny 邊緣偵測完成：低門檻 ${t}，高門檻 ${t * 2}。`);
+    }
+    cv.imshow(afterCanvas, dst);
+    downloadBtn.disabled = false;
+  } catch (err) {
+    console.error(err);
+    setStatus('處理失敗，請換一張圖片，或重新整理頁面再試。', true);
+  } finally {
+    src.delete();
+    if (dst) dst.delete();
+  }
+}
+
+downloadBtn.addEventListener('click', () => {
+  const link = document.createElement('a');
+  link.download = 'face-tool-result.png';
+  link.href = afterCanvas.toDataURL('image/png');
+  link.click();
+});
+</script>
+<script async src="https://docs.opencv.org/4.x/opencv.js" onload="onOpenCvReady()" onerror="setStatus('OpenCV.js 載入失敗，請檢查網路後重新整理。', true)"></script>
+</body>
+</html>
